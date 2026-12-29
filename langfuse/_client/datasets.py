@@ -10,6 +10,7 @@ from langfuse.experiment import (
     EvaluatorFunction,
     ExperimentResult,
     RunEvaluatorFunction,
+    RunStateStore,
     TaskFunction,
 )
 
@@ -91,6 +92,8 @@ class DatasetClient:
         max_concurrency: int = 50,
         metadata: Optional[Dict[str, Any]] = None,
         experiment_id: Optional[str] = None,
+        state_store: Optional[RunStateStore] = None,
+        resume: bool = False,
     ) -> ExperimentResult:
         """Run an experiment on this Langfuse dataset with automatic tracking.
 
@@ -136,6 +139,11 @@ class DatasetClient:
                 Create a reusable ID with `Langfuse.create_trace_id()` (random) or
                 `Langfuse.create_trace_id(seed="...")` (deterministic). See
                 `Langfuse.run_experiment` for details.
+            state_store: Optional :class:`RunStateStore` used to persist run and
+                item state for crash/resume. See `Langfuse.run_experiment` for details.
+            resume: If ``True``, validate the run manifest against ``state_store``,
+                skip already-``SUCCEEDED`` items, and retry ``PENDING`` / ``FAILED``
+                items with ``attempt + 1``. See `Langfuse.run_experiment` for details.
 
         Returns:
             ExperimentResult object containing:
@@ -311,5 +319,7 @@ class DatasetClient:
             max_concurrency=max_concurrency,
             metadata=metadata,
             experiment_id=experiment_id,
+            state_store=state_store,
+            resume=resume,
             _dataset_version=self.version,
         )

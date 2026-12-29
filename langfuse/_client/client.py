@@ -67,6 +67,12 @@ from langfuse._client.environment_variables import (
     LANGFUSE_TRACING_ENABLED,
     LANGFUSE_TRACING_ENVIRONMENT,
 )
+from langfuse._client.experiment_state import (
+    ExperimentRunItemRecord,
+    RunStateBuffer,
+    deserialize_state_payload,
+    serialize_state_payload,
+)
 from langfuse._client.propagation import (
     PropagatedExperimentAttributes,
     _detach_context_token_safely,
@@ -131,8 +137,11 @@ from langfuse.experiment import (
     ExperimentData,
     ExperimentItem,
     ExperimentItemResult,
+    ExperimentItemStatus,
     ExperimentResult,
+    ExperimentRunStatus,
     RunEvaluatorFunction,
+    RunStateStore,
     TaskFunction,
     _normalize_evaluator_result,
     _run_evaluator,
@@ -2611,6 +2620,8 @@ class Langfuse:
         max_concurrency: int = 50,
         metadata: Optional[Dict[str, str]] = None,
         experiment_id: Optional[str] = None,
+        state_store: Optional[RunStateStore] = None,
+        resume: bool = False,
         _dataset_version: Optional[datetime] = None,
     ) -> ExperimentResult:
         """Run an experiment on a dataset with automatic tracing and evaluation.
@@ -2672,6 +2683,15 @@ class Langfuse:
                 `createTraceId(seed)` returns the same ID). `run_evaluators` see only
                 the items of their own call, so each call adds its own run-level
                 scores to the shared experiment.
+            state_store: Optional :class:`RunStateStore` used to persist run and
+                item state for crash/resume. When provided, item transitions are
+                micro-batched through ``RunStateBuffer``, item-level evaluations
+                are preserved without storing raw outputs, and ``run_evaluators``
+                are gated on ``COMPLETED`` runs.
+            resume: If ``True``, validate the run manifest against ``state_store``,
+                skip already-``SUCCEEDED`` items, and retry ``PENDING`` / ``FAILED``
+                items with ``attempt + 1``. Requires ``state_store`` and an explicit
+                non-blank ``run_name`` or ``experiment_id``.
 
         Returns:
             ExperimentResult containing:
@@ -2814,6 +2834,7 @@ class Langfuse:
             - This method works in both sync and async contexts (Jupyter notebooks, web apps, etc.)
             - Async execution is handled automatically with smart event loop detection
         """
+        explicit_run_name = bool(run_name and run_name.strip())
         return cast(
             ExperimentResult,
             run_async_safely(
@@ -2832,6 +2853,9 @@ class Langfuse:
                     metadata=metadata,
                     experiment_id=experiment_id,
                     dataset_version=_dataset_version,
+                    state_store=state_store,
+                    resume=resume,
+                    _explicit_run_name=explicit_run_name,
                 ),
             ),
         )
@@ -2851,11 +2875,22 @@ class Langfuse:
         metadata: Optional[Dict[str, Any]] = None,
         experiment_id: Optional[str] = None,
         dataset_version: Optional[datetime] = None,
+        state_store: Optional[RunStateStore] = None,
+        resume: bool = False,
+        _explicit_run_name: bool = False,
     ) -> ExperimentResult:
         if experiment_id is not None and (
             not isinstance(experiment_id, str) or not experiment_id.strip()
         ):
             message = "experiment_id must be a non-empty string if provided."
+            raise ValueError(message)
+
+        if resume and state_store is None:
+            message = "resume=True requires a state_store."
+            raise ValueError(message)
+
+        if resume and not _explicit_run_name and experiment_id is None:
+            message = "resume=True requires an explicit run_name or experiment_id."
             raise ValueError(message)
 
         langfuse_logger.debug(
@@ -2881,58 +2916,227 @@ class Langfuse:
             None,
         )
         if experiment_id is None:
-            experiment_id = self._create_experiment_id(
-                project_id=project_id,
-                dataset_id=experiment_dataset_id,
-                run_name=run_name,
-            )
+            if experiment_dataset_id is not None and project_id is None and resume:
+                message = (
+                    "resume=True for Langfuse dataset items requires a resolvable "
+                    "project_id or an explicit experiment_id."
+                )
+                raise ValueError(message)
+            if (
+                experiment_dataset_id is None
+                and state_store is not None
+                and _explicit_run_name
+            ):
+                experiment_id = self._create_local_experiment_id(
+                    name=name,
+                    run_name=run_name,
+                )
+            else:
+                experiment_id = self._create_experiment_id(
+                    project_id=project_id,
+                    dataset_id=experiment_dataset_id,
+                    run_name=run_name,
+                )
         experiment_item_version = (
             self._format_experiment_item_version(dataset_version)
             if dataset_version is not None
             else None
         )
 
+        resolved_items = self._resolve_experiment_item_ids(data)
+        ordered_results: List[Optional[ExperimentItemResult]] = [None] * len(data)
+        items_to_run: List[Tuple[int, str, ExperimentItem, int]] = []
+        resumed_item_count = 0
+        run_already_completed = False
+        state_buffer: Optional[RunStateBuffer] = None
+
+        if state_store is not None:
+            state_buffer = RunStateBuffer(
+                state_store,
+                batch_size=getattr(state_store, "batch_size", 1),
+                flush_interval_seconds=getattr(
+                    state_store, "flush_interval_seconds", None
+                ),
+            )
+            manifest_hash = self._compute_experiment_manifest_hash(
+                dataset_id=experiment_dataset_id,
+                dataset_version=experiment_item_version,
+                item_ids=[item_id for item_id, _ in resolved_items],
+                evaluators=evaluators,
+                composite_evaluator=composite_evaluator,
+            )
+            run_state = await asyncio.to_thread(
+                state_store.init_or_resume_run,
+                run_id=experiment_id,
+                name=name,
+                run_name=run_name,
+                dataset_id=experiment_dataset_id,
+                dataset_version=experiment_item_version,
+                manifest_hash=manifest_hash,
+                total_items=len(data),
+                resume=resume,
+            )
+            run_already_completed = run_state.status == ExperimentRunStatus.COMPLETED
+            existing_records = await asyncio.to_thread(
+                state_store.get_item_records, experiment_id
+            )
+            for idx, (item_id, item) in enumerate(resolved_items):
+                existing = existing_records.get((item_id, 0))
+                if (
+                    existing is not None
+                    and existing.status == ExperimentItemStatus.SUCCEEDED
+                ):
+                    ordered_results[idx] = ExperimentItemResult(
+                        item=item,
+                        output=None,
+                        evaluations=self._deserialize_evaluations_from_state(
+                            existing.evaluations_json
+                        ),
+                        trace_id=existing.trace_id,
+                        experiment_id=experiment_id,
+                        status=ExperimentItemStatus.SUCCEEDED,
+                        attempt=existing.attempt,
+                        item_id=item_id,
+                    )
+                    resumed_item_count += 1
+                else:
+                    next_attempt = existing.attempt + 1 if existing is not None else 1
+                    items_to_run.append((idx, item_id, item, next_attempt))
+        else:
+            for idx, (item_id, item) in enumerate(resolved_items):
+                items_to_run.append((idx, item_id, item, 1))
+
         # Set up concurrency control
         semaphore = asyncio.Semaphore(max_concurrency)
 
-        # Process all items
-        async def process_item(item: ExperimentItem) -> ExperimentItemResult:
+        # Process remaining items
+        async def process_item(
+            idx: int,
+            item_id: str,
+            item: ExperimentItem,
+            attempt: int,
+        ) -> Tuple[int, ExperimentItemResult]:
             async with semaphore:
-                return await self._process_experiment_item(
-                    item,
-                    task,
-                    evaluators,
-                    composite_evaluator,
-                    experiment_id,
-                    name,
-                    run_name,
-                    description,
-                    metadata,
-                    experiment_item_version,
-                )
+                try:
+                    item_result = await self._process_experiment_item(
+                        item,
+                        task,
+                        evaluators,
+                        composite_evaluator,
+                        experiment_id,
+                        name,
+                        run_name,
+                        description,
+                        metadata,
+                        experiment_item_version,
+                        resolved_item_id=item_id,
+                        attempt=attempt,
+                    )
+                except Exception as exc:
+                    langfuse_logger.error("Item %s failed: %s", idx, exc)
+                    error_message = str(exc)
+                    if state_buffer is not None:
+                        await asyncio.to_thread(
+                            state_buffer.add,
+                            ExperimentRunItemRecord(
+                                run_id=experiment_id,
+                                item_id=item_id,
+                                trial_index=0,
+                                status=ExperimentItemStatus.FAILED,
+                                attempt=attempt,
+                                error_code=type(exc).__name__,
+                                error_message=error_message,
+                            ),
+                        )
+                    return (
+                        idx,
+                        ExperimentItemResult(
+                            item=item,
+                            output=None,
+                            evaluations=[],
+                            trace_id=None,
+                            experiment_id=experiment_id,
+                            status=ExperimentItemStatus.FAILED,
+                            attempt=attempt,
+                            error=error_message,
+                            item_id=item_id,
+                        ),
+                    )
 
-        # Run all items concurrently
-        tasks = [process_item(item) for item in data]
-        item_results = await asyncio.gather(*tasks, return_exceptions=True)
+                if state_buffer is not None:
+                    await asyncio.to_thread(
+                        state_buffer.add,
+                        ExperimentRunItemRecord(
+                            run_id=experiment_id,
+                            item_id=item_id,
+                            trial_index=0,
+                            status=ExperimentItemStatus.SUCCEEDED,
+                            attempt=attempt,
+                            trace_id=item_result.trace_id,
+                            evaluations_json=self._serialize_evaluations_for_state(
+                                item_result.evaluations
+                            ),
+                        ),
+                    )
+                return idx, item_result
 
-        # Filter out any exceptions and log errors
+        try:
+            if items_to_run:
+                tasks = [
+                    process_item(idx, item_id, item, attempt)
+                    for idx, item_id, item, attempt in items_to_run
+                ]
+                completed = await asyncio.gather(*tasks)
+                for idx, result in completed:
+                    ordered_results[idx] = result
+        except BaseException:
+            if state_buffer is not None:
+                try:
+                    state_buffer.flush()
+                except Exception as flush_exc:
+                    langfuse_logger.error(
+                        "Failed to flush experiment state buffer on abort: %s",
+                        flush_exc,
+                    )
+            raise
+
+        if state_buffer is not None:
+            await asyncio.to_thread(state_buffer.flush)
+
         valid_results: List[ExperimentItemResult] = []
-        for i, result in enumerate(item_results):
-            if isinstance(result, Exception):
-                langfuse_logger.error("Item %s failed: %s", i, result)
-            elif isinstance(result, ExperimentItemResult):
-                valid_results.append(result)  # type: ignore
+        failed_items: List[ExperimentItemResult] = []
+        for item_result in ordered_results:
+            if item_result is None:
+                continue
+            if item_result.status == ExperimentItemStatus.SUCCEEDED:
+                valid_results.append(item_result)
+            elif item_result.status == ExperimentItemStatus.FAILED:
+                failed_items.append(item_result)
 
-        # Run experiment-level evaluators
+        final_status = (
+            ExperimentRunStatus.COMPLETED
+            if not failed_items
+            else ExperimentRunStatus.INCOMPLETE
+        )
+
+        # Gate run-level aggregations on COMPLETED when state tracking is enabled.
         run_evaluations: List[Evaluation] = []
-        for run_evaluator in run_evaluators:
-            try:
-                evaluations = await _run_evaluator(
-                    run_evaluator, item_results=valid_results
-                )
-                run_evaluations.extend(evaluations)
-            except Exception as e:
-                langfuse_logger.error("Run evaluator failed: %s", e)
+        if state_store is None or final_status == ExperimentRunStatus.COMPLETED:
+            for run_evaluator in run_evaluators:
+                try:
+                    evaluations = await _run_evaluator(
+                        run_evaluator, item_results=valid_results
+                    )
+                    run_evaluations.extend(evaluations)
+                except Exception as e:
+                    langfuse_logger.error("Run evaluator failed: %s", e)
+        elif run_evaluators:
+            langfuse_logger.info(
+                "Skipping %s run evaluator(s) for run '%s' because status is %s",
+                len(run_evaluators),
+                run_name,
+                final_status.value,
+            )
 
         experiment_url = (
             f"{self._base_url}/project/{project_id}/experiments/results?baseline={urllib.parse.quote(experiment_id, safe='')}"
@@ -2959,6 +3163,13 @@ class Langfuse:
         # Flush scores and traces off the event loop; flush() blocks on network I/O.
         await asyncio.to_thread(self.flush)
 
+        if state_store is not None and not run_already_completed:
+            await asyncio.to_thread(
+                state_store.finalize_run,
+                experiment_id,
+                status=final_status,
+            )
+
         return ExperimentResult(
             name=name,
             run_name=run_name,
@@ -2967,7 +3178,105 @@ class Langfuse:
             run_evaluations=run_evaluations,
             experiment_id=experiment_id,
             experiment_url=experiment_url,
+            status=final_status,
+            failed_items=failed_items,
+            total_item_count=len(data),
+            resumed_item_count=resumed_item_count,
         )
+
+    @staticmethod
+    def _create_local_experiment_id(*, name: str, run_name: str) -> str:
+        payload = json.dumps(
+            ["langfuse-local-experiment-v1", name, run_name],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _resolve_experiment_item_ids(
+        data: ExperimentData,
+    ) -> List[Tuple[str, ExperimentItem]]:
+        resolved: List[Tuple[str, ExperimentItem]] = []
+        used_ids: set[str] = set()
+        for idx, item in enumerate(data):
+            if isinstance(item, dict):
+                explicit_id = item.get("id")
+                input_data = item.get("input")
+                if explicit_id is not None and str(explicit_id).strip():
+                    base_id = str(explicit_id)
+                elif input_data is not None:
+                    base_id = get_sha256_hash_hex(_serialize(input_data))[:16]
+                else:
+                    base_id = f"missing-input-{idx}"
+            else:
+                dataset_item_id = getattr(item, "id", None)
+                input_data = getattr(item, "input", None)
+                if dataset_item_id is not None and str(dataset_item_id).strip():
+                    base_id = str(dataset_item_id)
+                elif input_data is not None:
+                    base_id = get_sha256_hash_hex(_serialize(input_data))[:16]
+                else:
+                    base_id = f"missing-input-{idx}"
+
+            item_id = base_id
+            occurrence = 2
+            while item_id in used_ids:
+                item_id = f"{base_id}#{occurrence}"
+                occurrence += 1
+            used_ids.add(item_id)
+            resolved.append((item_id, cast(ExperimentItem, item)))
+        return resolved
+
+    @staticmethod
+    def _compute_experiment_manifest_hash(
+        *,
+        dataset_id: Optional[str],
+        dataset_version: Optional[str],
+        item_ids: List[str],
+        evaluators: List[EvaluatorFunction],
+        composite_evaluator: Optional[CompositeEvaluatorFunction],
+    ) -> str:
+        manifest = {
+            "dataset_id": dataset_id,
+            "dataset_version": dataset_version,
+            "item_ids": item_ids,
+            "evaluators": [_get_evaluator_name(ev) for ev in evaluators],
+            "composite_evaluator": (
+                _get_evaluator_name(composite_evaluator)
+                if composite_evaluator is not None
+                else None
+            ),
+        }
+        payload = json.dumps(
+            manifest,
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _serialize_evaluations_for_state(evaluations: List[Evaluation]) -> str:
+        payload = [
+            {
+                "name": ev.name,
+                "value": ev.value,
+                "comment": ev.comment,
+                "metadata": ev.metadata,
+                "data_type": ev.data_type,
+                "config_id": ev.config_id,
+            }
+            for ev in evaluations
+        ]
+        return serialize_state_payload(payload)
+
+    @staticmethod
+    def _deserialize_evaluations_from_state(raw: Optional[str]) -> List[Evaluation]:
+        data = deserialize_state_payload(raw)
+        if not data:
+            return []
+        return [Evaluation(**entry) for entry in data]
 
     def _create_experiment_id(
         self,
@@ -3013,6 +3322,8 @@ class Langfuse:
         experiment_description: Optional[str],
         experiment_metadata: Optional[Dict[str, Any]] = None,
         experiment_item_version: Optional[str] = None,
+        resolved_item_id: Optional[str] = None,
+        attempt: int = 1,
     ) -> ExperimentItemResult:
         with self.start_as_current_observation(name="experiment-item-run") as span:
             try:
@@ -3069,7 +3380,9 @@ class Langfuse:
                 }
 
                 experiment_item_id = (
-                    dataset_item_id or get_sha256_hash_hex(_serialize(input_data))[:16]
+                    resolved_item_id
+                    or dataset_item_id
+                    or get_sha256_hash_hex(_serialize(input_data))[:16]
                 )
                 experiment_span_attributes = {
                     k: v
@@ -3303,6 +3616,9 @@ class Langfuse:
                 evaluations=evaluations,
                 trace_id=trace_id,
                 experiment_id=experiment_id,
+                status=ExperimentItemStatus.SUCCEEDED,
+                attempt=attempt,
+                item_id=experiment_item_id,
             )
 
     def _create_experiment_run_name(

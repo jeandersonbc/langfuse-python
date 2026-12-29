@@ -21,6 +21,11 @@ from typing import (
     overload,
 )
 
+from langfuse._client.experiment_state import (
+    ExperimentItemStatus,
+    ExperimentRunStatus,
+    RunStateStore,
+)
 from langfuse.api import DatasetItem
 from langfuse.logger import langfuse_logger as logger
 from langfuse.types import ExperimentScoreType
@@ -38,6 +43,8 @@ class LocalExperimentItem(TypedDict, total=False):
     flexibility in data structure.
 
     Attributes:
+        id: Optional deterministic identifier for this item used to track
+            state across resumes. When omitted, a hash of ``input`` is used.
         input: The input data to pass to the task function. Can be any type that
             your task function can process (string, dict, list, etc.). This is
             typically the prompt, question, or data that your task will operate on.
@@ -76,6 +83,7 @@ class LocalExperimentItem(TypedDict, total=False):
         ```
     """
 
+    id: str
     input: Any
     expected_output: Any
     metadata: Optional[Dict[str, Any]]
@@ -244,6 +252,10 @@ class ExperimentItemResult:
             to link the experiment result with the detailed trace in Langfuse UI.
         experiment_id: ID of the experiment run this item belongs to.
         dataset_run_id: Deprecated alias of `experiment_id`.
+        status: Execution status for this item (defaults to ``SUCCEEDED``).
+        attempt: 1-based execution attempt count for this item.
+        error: Optional error message when ``status`` is ``FAILED``.
+        item_id: Optional deterministic identifier for this item within the run.
 
     Examples:
         Accessing item result data:
@@ -286,6 +298,10 @@ class ExperimentItemResult:
         trace_id: Optional[str],
         experiment_id: Optional[str] = None,
         dataset_run_id: Optional[str] = None,
+        status: ExperimentItemStatus = ExperimentItemStatus.SUCCEEDED,
+        attempt: int = 1,
+        error: Optional[str] = None,
+        item_id: Optional[str] = None,
     ):
         """Initialize an ExperimentItemResult with the provided data.
 
@@ -297,6 +313,10 @@ class ExperimentItemResult:
             experiment_id: ID of the experiment run this item belongs to.
             dataset_run_id: Deprecated alias of `experiment_id`. Used only when
                 `experiment_id` is not provided.
+            status: Execution status for this item (defaults to ``SUCCEEDED``).
+            attempt: 1-based execution attempt count for this item.
+            error: Optional error message when ``status`` is ``FAILED``.
+            item_id: Optional deterministic identifier for this item within the run.
 
         Note:
             All arguments must be provided as keywords. Positional arguments will raise a TypeError.
@@ -306,6 +326,10 @@ class ExperimentItemResult:
         self.evaluations = evaluations
         self.trace_id = trace_id
         self.experiment_id = experiment_id or dataset_run_id
+        self.status = status
+        self.attempt = attempt
+        self.error = error
+        self.item_id = item_id
 
     @property
     def dataset_run_id(self) -> Optional[str]:
@@ -337,6 +361,12 @@ class ExperimentResult:
             Langfuse UI. None if the project ID could not be resolved.
         dataset_run_id: Deprecated alias of `experiment_id`.
         dataset_run_url: Deprecated alias of `experiment_url`.
+        status: Final run lifecycle status (``COMPLETED`` or ``INCOMPLETE``).
+        failed_items: List of item results that failed execution.
+        total_item_count: Total number of items in the dataset for this run.
+        resumed_item_count: Number of items restored from persisted state
+            without re-executing the task function.
+        completion_rate: Fraction of total items that succeeded (property).
 
     Examples:
         Basic usage with local dataset:
@@ -397,6 +427,10 @@ class ExperimentResult:
         experiment_url: Optional[str] = None,
         dataset_run_id: Optional[str] = None,
         dataset_run_url: Optional[str] = None,
+        status: Optional[ExperimentRunStatus] = None,
+        failed_items: Optional[List[ExperimentItemResult]] = None,
+        total_item_count: Optional[int] = None,
+        resumed_item_count: int = 0,
     ):
         """Initialize an ExperimentResult with the provided data.
 
@@ -412,6 +446,13 @@ class ExperimentResult:
                 returns `experiment_id`.
             dataset_run_url: Deprecated alias of `experiment_url`. Used only when
                 `experiment_url` is not provided.
+            status: Final run lifecycle status. Defaults to ``INCOMPLETE`` when
+                ``failed_items`` is non-empty, otherwise ``COMPLETED``.
+            failed_items: Optional list of item results that failed execution.
+            total_item_count: Total number of items in the dataset for this run.
+                Defaults to ``len(item_results) + len(failed_items)``.
+            resumed_item_count: Number of items loaded from persisted state
+                without re-executing the task function.
         """
         self.name = name
         self.run_name = run_name
@@ -420,6 +461,29 @@ class ExperimentResult:
         self.run_evaluations = run_evaluations
         self.experiment_id = experiment_id
         self.experiment_url = experiment_url or dataset_run_url
+        self.failed_items: List[ExperimentItemResult] = list(failed_items or [])
+        self.status: ExperimentRunStatus = (
+            status
+            if status is not None
+            else (
+                ExperimentRunStatus.INCOMPLETE
+                if self.failed_items
+                else ExperimentRunStatus.COMPLETED
+            )
+        )
+        self.total_item_count: int = (
+            total_item_count
+            if total_item_count is not None
+            else len(item_results) + len(self.failed_items)
+        )
+        self.resumed_item_count: int = resumed_item_count
+
+    @property
+    def completion_rate(self) -> float:
+        """Fraction of total items that succeeded."""
+        if self.total_item_count == 0:
+            return 1.0
+        return len(self.item_results) / self.total_item_count
 
     @property
     def dataset_run_id(self) -> str:
@@ -524,7 +588,7 @@ class ExperimentResult:
                 logger.warning(f"Poor performance detected:\n{result.format(include_item_results=True)}")
             ```
         """
-        if not self.item_results:
+        if not self.item_results and not self.failed_items:
             return "No experiment results to display."
 
         output = ""
@@ -582,6 +646,22 @@ class ExperimentResult:
             output += f" - {self.description}"
 
         output += f"\n{len(self.item_results)} items"
+        output += f"\nStatus: {self.status.value}"
+        output += (
+            f"\nCompletion: {len(self.item_results)}/{self.total_item_count} "
+            f"({self.completion_rate * 100:.1f}%)"
+        )
+        if self.resumed_item_count > 0:
+            output += f"\nResumed: {self.resumed_item_count} items"
+        if self.failed_items:
+            output += f"\nFailed Items ({len(self.failed_items)}):"
+            for failed_item in self.failed_items:
+                item_label = failed_item.item_id or "<unknown>"
+                error_summary = failed_item.error or "unknown error"
+                output += (
+                    f"\n  - {item_label} (attempt {failed_item.attempt}): "
+                    f"{error_summary}"
+                )
 
         # Collect unique evaluation names across all items
         evaluation_names = set()
@@ -595,8 +675,8 @@ class ExperimentResult:
                 output += f"\n  • {eval_name}"
             output += "\n"
 
-        # Calculate and display average scores
-        if evaluation_names:
+        # Calculate and display average scores only for complete runs
+        if self.status == ExperimentRunStatus.COMPLETED and evaluation_names:
             output += "\nAverage Scores:"
             for eval_name in evaluation_names:
                 scores = []
@@ -611,6 +691,17 @@ class ExperimentResult:
                     avg = sum(scores) / len(scores)
                     output += f"\n  • {eval_name}: {avg:.3f}"
             output += "\n"
+        elif self.status != ExperimentRunStatus.COMPLETED:
+            if self.run_evaluations:
+                if evaluation_names:
+                    output += (
+                        f"\nAverage Scores: Skipped (run is {self.status.value})\n"
+                    )
+            else:
+                output += (
+                    f"\nAggregations: Skipped (run is {self.status.value}; "
+                    "resume to compute)\n"
+                )
 
         # Display run-level evaluations
         if self.run_evaluations:
@@ -1165,6 +1256,8 @@ class RunnerContext:
         max_concurrency: int = 50,
         metadata: Optional[Dict[str, str]] = None,
         experiment_id: Optional[str] = None,
+        state_store: Optional[RunStateStore] = None,
+        resume: bool = False,
         _dataset_version: Optional[datetime] = None,
     ) -> ExperimentResult:
         resolved_data = data if data is not None else self.data
@@ -1195,6 +1288,8 @@ class RunnerContext:
             max_concurrency=max_concurrency,
             metadata=merged_metadata,
             experiment_id=experiment_id,
+            state_store=state_store,
+            resume=resume,
             _dataset_version=resolved_dataset_version,
         )
 
